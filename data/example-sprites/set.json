@@ -1,0 +1,4 @@
+{
+  "tile_size": 64,
+  "sprites": ["diamond.png", "ring.png", "disc.png"]
+}

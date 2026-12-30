@@ -1,0 +1,184 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float4 atlas_info;      // columns, rows, tile size, blur levels
+uniform float2 atlas_size;
+uniform float4 tumble_settings; // perspective, edge fade, minimum thickness, enabled
+uniform float color_mode;       // 0 = Mask, 1 = RGBA, 2 = Tint
+uniform float4 fire_params;     // depth of field, core intensity, halo strength, curvature
+uniform float4 fire_wind;       // screen-space direction xy, normalized strength, unused
+uniform float4 fire_core_color;
+uniform float4 fire_edge_color;
+uniform float4 fire_cool_color;
+uniform float4 fire_halo_color;
+
+sampler_state particle_sampler {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertIn {
+	float4 pos    : POSITION;
+	float4 data   : TEXCOORD0; // corner xy, sprite index, opacity
+	float4 motion : TEXCOORD1; // snow: half size/roll/pitch/yaw; fire: width/roll/depth/life
+	float4 color  : COLOR;
+};
+
+struct VertOut {
+	float4 pos   : POSITION;
+	float2 uv    : TEXCOORD0;
+	float4 color : COLOR;
+};
+
+float2 particle_atlas_uv(float sprite, float blur_level, float2 corner)
+{
+	const float linear_index = sprite * atlas_info.w + blur_level;
+	const float2 tile = float2(fmod(linear_index, atlas_info.x), floor(linear_index / atlas_info.x));
+	const float2 unit_uv = (corner + 1.0) * 0.5;
+	const float2 tile_uv = 0.5 + unit_uv * (atlas_info.z - 1.0);
+	return (tile * atlas_info.z + tile_uv) / atlas_size;
+}
+
+VertOut VSParticle(VertIn input)
+{
+	VertOut output;
+	const float half_size = input.motion.x;
+	const float2 corner = input.data.xy;
+	const float roll = input.motion.y;
+	const float roll_sine = sin(roll);
+	const float roll_cosine = cos(roll);
+	float2 screen_corner;
+	float edge_alpha = 1.0;
+
+	if (tumble_settings.w < 0.5) {
+		screen_corner = float2(corner.x * roll_cosine - corner.y * roll_sine,
+				       corner.x * roll_sine + corner.y * roll_cosine);
+	} else {
+		const float pitch = input.motion.z;
+		const float yaw = input.motion.w;
+		const float pitch_sine = sin(pitch);
+		const float pitch_cosine = cos(pitch);
+		const float yaw_sine = sin(yaw);
+		const float yaw_cosine = cos(yaw);
+		const float2 rolled_u = float2(roll_cosine, roll_sine);
+		const float2 rolled_v = float2(-roll_sine, roll_cosine);
+		float3 u = float3(rolled_u.x, rolled_u.y * pitch_cosine, rolled_u.y * pitch_sine);
+		float3 v = float3(rolled_v.x, rolled_v.y * pitch_cosine, rolled_v.y * pitch_sine);
+		u = float3(u.x * yaw_cosine + u.z * yaw_sine, u.y, -u.x * yaw_sine + u.z * yaw_cosine);
+		v = float3(v.x * yaw_cosine + v.z * yaw_sine, v.y, -v.x * yaw_sine + v.z * yaw_cosine);
+		float2 projected_u = u.xy;
+		float2 projected_v = v.xy;
+		const float minimum_thickness = tumble_settings.z;
+		const float length_u = length(projected_u);
+		const float length_v = length(projected_v);
+		if (length_u < minimum_thickness)
+			projected_u = (length_u > 0.0001 ? projected_u / length_u : rolled_u) * minimum_thickness;
+		if (length_v < minimum_thickness)
+			projected_v = (length_v > 0.0001 ? projected_v / length_v : rolled_v) * minimum_thickness;
+		const float depth = corner.x * u.z + corner.y * v.z;
+		const float perspective = 1.0 / max(0.35, 1.0 - depth * tumble_settings.x);
+		screen_corner = (corner.x * projected_u + corner.y * projected_v) * perspective;
+		const float facing = saturate(abs(pitch_cosine * yaw_cosine));
+		edge_alpha = 1.0 - tumble_settings.y * (1.0 - facing);
+	}
+
+	output.pos = mul(float4(input.pos.xy + screen_corner * half_size, 0.0, 1.0), ViewProj);
+	output.uv = particle_atlas_uv(input.data.z, 0.0, corner);
+	output.color = float4(input.color.rgb, input.color.a * input.data.w * edge_alpha);
+	return output;
+}
+
+float4 PSParticle(VertOut input) : TARGET
+{
+	const float4 texel = image.Sample(particle_sampler, input.uv);
+	float3 rgb = input.color.rgb;
+	if (color_mode > 1.5)
+		rgb = texel.rgb * input.color.rgb;
+	else if (color_mode > 0.5)
+		rgb = texel.rgb;
+	return float4(rgb, input.color.a * texel.a);
+}
+
+struct FireVertOut {
+	float4 pos   : POSITION;
+	float2 uv0   : TEXCOORD0;
+	float2 uv1   : TEXCOORD1;
+	float2 local : TEXCOORD2;
+	float blend  : TEXCOORD3;
+	float life   : TEXCOORD4;
+	float4 color : COLOR;
+};
+
+FireVertOut VSFire(VertIn input)
+{
+	FireVertOut output;
+	const float2 corner = input.data.xy;
+	const float roll = input.motion.y;
+	const float sine = sin(roll);
+	const float cosine = cos(roll);
+	const float2 local_x = float2(cosine, sine);
+	const float bend = clamp(dot(fire_wind.xy, local_x) * fire_wind.z * fire_params.w, -1.50, 1.50);
+	const float2 half_size = float2(input.motion.x, input.pos.z);
+	// The host subdivides the spark along local Y. Bend its actual centerline toward
+	// the transverse wind component; amplitude scales with length, not tiny width.
+	const float curve = bend * input.pos.z * 0.45 * (1.0 - corner.y * corner.y);
+	const float2 scaled = corner * half_size + float2(curve, 0.0);
+	const float2 rotated = float2(scaled.x * cosine - scaled.y * sine, scaled.x * sine + scaled.y * cosine);
+	output.pos = mul(float4(input.pos.xy + rotated, 0.0, 1.0), ViewProj);
+
+	const float blur_position = input.motion.z * fire_params.x * max(0.0, atlas_info.w - 1.0);
+	const float level0 = floor(blur_position);
+	const float level1 = min(atlas_info.w - 1.0, level0 + 1.0);
+	output.uv0 = particle_atlas_uv(input.data.z, level0, corner);
+	output.uv1 = particle_atlas_uv(input.data.z, level1, corner);
+	output.blend = blur_position - level0;
+	output.life = input.motion.w;
+	output.local = corner;
+	// Fire uses the common color control as master opacity; RGB comes from the four fire color controls.
+	output.color = float4(1.0, 1.0, 1.0, input.color.a * input.data.w);
+	return output;
+}
+
+float4 PSFire(FireVertOut input) : TARGET
+{
+	const float shape0 = image.Sample(particle_sampler, input.uv0).a;
+	const float shape1 = image.Sample(particle_sampler, input.uv1).a;
+	const float shape = lerp(shape0, shape1, input.blend);
+	const float heat = 1.0 - saturate(input.life);
+
+	// The curved mesh carries the sprite, analytic hot center, and halo together.
+	const float2 core_position = input.local * float2(1.35, 0.72);
+	const float core_falloff = pow(saturate(1.0 - length(core_position)), 2.0);
+	const float core_mask = shape * core_falloff * fire_params.y;
+	const float2 halo_position = input.local * float2(0.90, 0.62);
+	const float halo_mask = pow(saturate(1.0 - length(halo_position)), 2.0) * fire_params.z;
+
+	const float3 edge_rgb = lerp(fire_cool_color.rgb, fire_edge_color.rgb, heat);
+	const float3 core_rgb = lerp(fire_cool_color.rgb, fire_core_color.rgb, pow(heat, 0.45));
+	const float edge_alpha = lerp(fire_cool_color.a, fire_edge_color.a, heat);
+	const float core_alpha = lerp(fire_cool_color.a, fire_core_color.a, pow(heat, 0.45));
+	float3 rgb = core_rgb * core_mask * core_alpha;
+	rgb += edge_rgb * shape * edge_alpha * 0.85;
+	rgb += fire_halo_color.rgb * halo_mask * fire_halo_color.a * (0.35 + 0.65 * heat);
+
+	// Additive ONE/ONE blending is enabled by the host; RGB is premultiplied by particle/master opacity.
+	return float4(rgb * input.color.a, 0.0);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSParticle(input);
+		pixel_shader  = PSParticle(input);
+	}
+}
+
+technique DrawFire
+{
+	pass
+	{
+		vertex_shader = VSFire(input);
+		pixel_shader  = PSFire(input);
+	}
+}

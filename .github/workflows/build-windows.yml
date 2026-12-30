@@ -1,0 +1,35 @@
+name: Build Windows plugin
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: pwsh
+        run: cmake --preset windows-ci-x64
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build --preset windows-ci-x64 --config Release --parallel
+
+      - name: Install
+        shell: pwsh
+        run: cmake --install build_x64 --prefix release/Release --config Release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $Version = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
+          Compress-Archive -Path release/Release/obs-particle-effects -DestinationPath "release/obs-particle-effects-$Version-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-particle-effects-windows-x64
+          path: release/obs-particle-effects-*-windows-x64.zip
